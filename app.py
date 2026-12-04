@@ -1,4 +1,5 @@
 import math
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -158,7 +159,9 @@ section[data-testid="stSidebar"] { background: var(--panel); border-right: 1px s
 .side-title { font-family: 'Sora', sans-serif; font-weight: 600; color: var(--text); margin: 6px 0 2px 0; }
 
 /* Inputs */
-div[data-baseweb="input"], div[data-baseweb="base-input"] { background: var(--panel2) !important; border-radius: 12px !important; }
+div[data-baseweb="input"], div[data-baseweb="base-input"], div[data-baseweb="textarea"], div[data-baseweb="textarea"] textarea { background: var(--panel2) !important; border-radius: 12px !important; }
+div[data-baseweb="textarea"] { border: 1px solid var(--line) !important; }
+div[data-baseweb="textarea"]:focus-within { border-color: var(--blue) !important; box-shadow: 0 0 0 3px rgba(61,123,255,.25); }
 div[data-baseweb="input"] { border: 1px solid var(--line) !important; }
 div[data-baseweb="input"]:focus-within { border-color: var(--blue) !important; box-shadow: 0 0 0 3px rgba(61,123,255,.25); }
 input, textarea { color: var(--text) !important; -webkit-text-fill-color: var(--text) !important; }
@@ -395,6 +398,8 @@ for k, val in DEFAULTS.items():
 st.session_state.setdefault("history", [])
 st.session_state.setdefault("result", None)
 st.session_state.setdefault("run_count", 0)
+st.session_state.setdefault("msg_text", "")
+st.session_state.setdefault("autofill_note", None)
 
 
 def apply_preset(name):
@@ -407,6 +412,73 @@ def reset_all():
     for k, val in DEFAULTS.items():
         st.session_state[k] = val
     st.session_state["result"] = None
+    st.session_state["msg_text"] = ""
+    st.session_state["autofill_note"] = None
+
+
+# ----------------------------------------------------------------------------
+# Paste a message -> features are filled automatically
+# ----------------------------------------------------------------------------
+# NOTE: these word lists are a standard estimate. If your notebook used its own
+# lists or formula for the keyword scores, replace them here to match training.
+SPAM_WORDS = [
+    "free", "win", "winner", "won", "prize", "cash", "offer", "urgent", "claim",
+    "congratulations", "click", "limited", "bonus", "guaranteed", "lottery",
+    "loan", "discount", "deal", "verify", "suspended", "reward", "gift",
+    "act now", "click here", "risk free", "no cost", "exclusive", "selected",
+    "password", "bank", "investment", "earn", "million", "dollars",
+]
+LEGIT_WORDS = [
+    "meeting", "thanks", "thank", "please", "tomorrow", "today", "lunch",
+    "dinner", "call", "project", "report", "schedule", "regards", "hello",
+    "hi", "see you", "family", "home", "class", "homework", "office",
+    "team", "review", "sorry", "ok", "okay", "yesterday", "morning",
+]
+URL_PATTERN = re.compile(r"(https?://\S+|www\.\S+)", re.IGNORECASE)
+
+
+def count_hits(text_lower, words):
+    """Return (total hits, list of matched words)."""
+    total, matched = 0, []
+    for w in words:
+        n = len(re.findall(r"\b" + re.escape(w) + r"\b", text_lower))
+        if n:
+            total += n
+            matched.append(w)
+    return total, matched
+
+
+def extract_features(text):
+    low = text.lower()
+    spam_hits, spam_found = count_hits(low, SPAM_WORDS)
+    legit_hits, legit_found = count_hits(low, LEGIT_WORDS)
+    return {
+        "message_length": len(text),
+        "word_count": len(text.split()),
+        "num_urls": len(URL_PATTERN.findall(text)),
+        "num_digits": sum(ch.isdigit() for ch in text),
+        "num_special_chars": sum(1 for ch in text if not ch.isalnum() and not ch.isspace()),
+        "spam_keyword_score": float(spam_hits),
+        "legit_keyword_score": float(legit_hits),
+    }, spam_found, legit_found
+
+
+def autofill_from_message():
+    text = st.session_state.get("msg_text", "").strip()
+    if not text:
+        st.session_state["autofill_note"] = ("warn", "Paste a message first, then press Fill from message.")
+        return
+    feats, spam_found, legit_found = extract_features(text)
+    for k, val in feats.items():
+        st.session_state[k] = val
+    st.session_state["result"] = None
+    parts = [
+        f"{feats['message_length']} characters, {feats['word_count']} words",
+        f"{feats['num_urls']} link(s), {feats['num_digits']} digit(s)",
+        "spam words: " + (", ".join(spam_found) if spam_found else "none"),
+        "normal words: " + (", ".join(legit_found) if legit_found else "none"),
+    ]
+    st.session_state["autofill_note"] = ("ok", " · ".join(parts))
 
 
 # ----------------------------------------------------------------------------
@@ -482,7 +554,24 @@ with tab_analyze:
     left, right = st.columns([1.15, 1], gap="large")
 
     with left:
-        st.markdown('<div class="section-title">1 · The message</div><div class="section-sub">What does the text look like?</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-title">Quick start: paste a message</div><div class="section-sub">We count length, links, digits and keywords for you. You can still edit every value below.</div>', unsafe_allow_html=True)
+        st.text_area(
+            "Message text", key="msg_text", height=110,
+            placeholder="Example: Congratulations! You won $1000. Click http://win-prize.com now to claim your free gift.",
+            label_visibility="collapsed",
+        )
+        b1, b2 = st.columns([2, 1])
+        b1.button("✨ Fill from message", on_click=autofill_from_message, use_container_width=True)
+        b2.button("Clear text", on_click=lambda: st.session_state.update(msg_text="", autofill_note=None), use_container_width=True)
+        note = st.session_state.get("autofill_note")
+        if note:
+            (st.success if note[0] == "ok" else st.warning)(
+                ("Filled automatically. " + note[1]) if note[0] == "ok" else note[1]
+            )
+            if note[0] == "ok":
+                st.caption("Keyword scores are estimates based on a standard word list. Adjust them below if you know better.")
+
+        st.markdown('<div class="section-title" style="margin-top:18px;">1 · The message</div><div class="section-sub">What does the text look like?</div>', unsafe_allow_html=True)
         c1, c2 = st.columns(2)
         c1.number_input("Message length (characters)", min_value=0, key="message_length")
         c2.number_input("Word count", min_value=0, key="word_count")
@@ -662,7 +751,7 @@ with tab_help:
     st.markdown(
         """
 1. Pick a classifier in the sidebar, or keep the default.
-2. Enter the message details, or press an example button in the sidebar.
+2. Paste a message and press **Fill from message**, or enter the details by hand, or press an example button in the sidebar.
 3. Press **Analyze message** to see the verdict, risk meter and reasons.
 4. Open **History** to review earlier checks or download them.
         """
